@@ -10,9 +10,15 @@ import networkx as nx
 import numpy as np
 import pandas as pd
 from loguru import logger
-from pyproj import CRS
+from pyproj import CRS, Geod
 from shapely.geometry import LineString, MultiPolygon, Point, Polygon
 from shapely.geometry.base import BaseGeometry
+
+from .distance import (
+    GEOGRAPHIC_DISTANCE_METRICS,
+    DistanceMetric,
+    calculate_distances,
+)
 
 
 def sample_points(
@@ -277,11 +283,52 @@ def _create_k_col(k, n, random_state=None) -> np.ndarray:
         raise ValueError("k must be an integer or a float.")
 
 
-def _find_scaling_factor(gdf) -> float:
+def _extract_positions(gdf: gpd.GeoDataFrame) -> np.ndarray:
+    """Extract (x, y) coordinates from point or polygon centroid geometries."""
+    if gdf.geometry.geom_type.iloc[0] in ("Polygon", "MultiPolygon"):
+        centroids = gdf.geometry.centroid
+        return np.column_stack([centroids.x.values, centroids.y.values])
+    return np.column_stack([gdf.geometry.x.values, gdf.geometry.y.values])
+
+
+def _find_scaling_factor(
+    gdf: gpd.GeoDataFrame,
+    distance_metric: DistanceMetric = "euclidean",
+    *,
+    geod: Geod | None = None,
+) -> float:
     logger.debug("Finding scaling factor")
     min_x, min_y, max_x, max_y = gdf.geometry.total_bounds
-    # calculate the distance between the two corners of the bounding box
-    dist = ((max_x - min_x) ** 2 + (max_y - min_y) ** 2) ** 0.5
+    # Calculate the distance between the two corners of the bounding box.
+    min_corner = np.array([min_x, min_y], dtype=float)
+    max_corner = np.array([max_x, max_y], dtype=float)
+    if (
+        isinstance(distance_metric, str)
+        and distance_metric.lower() in GEOGRAPHIC_DISTANCE_METRICS
+        and (max_x - min_x) > 180.0
+    ):
+        # Splitting via the bounding-box midpoint avoids short-way wrapping
+        # across the antimeridian (including near-zero haversine(-180, 180)).
+        mid = np.array([(min_x + max_x) / 2.0, (min_y + max_y) / 2.0], dtype=float)
+        dist = float(
+            calculate_distances(
+                min_corner, mid, metric=distance_metric, crs=gdf.crs, geod=geod
+            )
+        ) + float(
+            calculate_distances(
+                mid, max_corner, metric=distance_metric, crs=gdf.crs, geod=geod
+            )
+        )
+    else:
+        dist = float(
+            calculate_distances(
+                min_corner,
+                max_corner,
+                metric=distance_metric,
+                crs=gdf.crs,
+                geod=geod,
+            )
+        )
     # minimum distance is 1/20 of the bounding box diagonal
     # distances less than this will have a probability of 1 to be connected if chosen
     # distances greater than this will have a probability of (distance / min_dist) ^ (-a) to be connected if chosen
@@ -308,7 +355,7 @@ def _get_id_col_array(gdf: gpd.GeoDataFrame, id_col: str | None) -> np.ndarray:
 
 
 def _set_node_attributes(graph, gdf, id_col, node_attributes):
-    if gdf.geometry.geom_type.iloc[0] == "Polygon":
+    if gdf.geometry.geom_type.iloc[0] in ("Polygon", "MultiPolygon"):
         pos_x_array = gdf.geometry.centroid.x.values
         pos_y_array = gdf.geometry.centroid.y.values
     else:

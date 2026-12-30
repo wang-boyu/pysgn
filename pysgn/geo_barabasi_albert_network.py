@@ -8,8 +8,15 @@ import pandas as pd
 from loguru import logger
 from tqdm.auto import tqdm
 
+from .distance import (
+    DistanceMetric,
+    _get_geod,
+    _validate_crs_for_distance_metric,
+    calculate_distances,
+)
 from .utils import (
     _compute_probabilities,
+    _extract_positions,
     _find_scaling_factor,
     _get_id_col_array,
     _set_node_attributes,
@@ -27,6 +34,7 @@ def geo_barabasi_albert_network(
     node_attributes: bool | str | list[str] = True,
     constraint: Callable | None = None,
     node_order: Callable[[pd.DataFrame], np.ndarray] | str | None = None,
+    distance_metric: DistanceMetric = "euclidean",
     random_state: int | None = None,
     verbose: bool = False,
 ) -> nx.Graph:
@@ -86,6 +94,14 @@ def geo_barabasi_albert_network(
                                                                             If a callable, the function should take a GeoDataFrame and return an array of indices.
                                                                             If a string, the string is interpreted as a column name that contains order indices.
 
+        distance_metric (str | Callable): distance metric used to compute pairwise distances and the
+                                          default scaling factor, default is "euclidean". Supported
+                                          built-in values are "euclidean" (planar CRS units),
+                                          "haversine" (great-circle meters for geographic CRS), and
+                                          "geodesic" (ellipsoidal meters via pyproj.Geod for
+                                          geographic CRS). A custom callable taking
+                                          ``(origin, targets)`` coordinate arrays may also be passed.
+
         random_state (int | None): random seed for reproducibility, default is None.
 
         verbose (bool): whether to show detailed progress messages, default is False
@@ -101,19 +117,8 @@ def geo_barabasi_albert_network(
         f"Building geo Barabási-Albert network with m={m}, a={a}, scaling_factor={scaling_factor}, max_degree={max_degree}"
     )
 
-    if gdf.crs and gdf.crs.is_geographic:
-        warnings.warn(
-            "Geometry is in a geographic CRS. Results from distance calculations may be incorrect. "
-            "Consider re-projecting using 'to_crs()'.",
-            UserWarning,
-            stacklevel=2,
-        )
-    if gdf.crs is None:
-        warnings.warn(
-            "Input GeoDataFrame has no CRS; storing crs=None. Downstream exports will produce GeoDataFrames with an undefined coordinate reference system.",
-            UserWarning,
-            stacklevel=2,
-        )
+    metric = _validate_crs_for_distance_metric(gdf, distance_metric, stacklevel=3)
+    geod = _get_geod(gdf.crs) if metric == "geodesic" else None
 
     # Determine node addition order.
     if node_order is None:
@@ -142,15 +147,10 @@ def geo_barabasi_albert_network(
 
     # Compute scaling_factor if not provided.
     if scaling_factor is None:
-        scaling_factor = _find_scaling_factor(gdf)
+        scaling_factor = _find_scaling_factor(gdf, distance_metric=metric, geod=geod)
 
     # Extract positions from the GeoDataFrame and reorder them.
-    if gdf.geometry.geom_type.iloc[0] == "Polygon":
-        positions = np.column_stack([gdf.geometry.centroid.x, gdf.geometry.centroid.y])[
-            order
-        ]
-    else:
-        positions = np.column_stack([gdf.geometry.x, gdf.geometry.y])[order]
+    positions = _extract_positions(gdf)[order]
 
     # Initialize the graph and create the seed network.
     if len(gdf) < m:
@@ -181,9 +181,15 @@ def geo_barabasi_albert_network(
                 )
             ):
                 continue
-            dx = positions[i, 0] - positions[j, 0]
-            dy = positions[i, 1] - positions[j, 1]
-            distance = (dx**2 + dy**2) ** 0.5
+            distance = float(
+                calculate_distances(
+                    positions[i],
+                    positions[j],
+                    metric=metric,
+                    crs=gdf.crs,
+                    geod=geod,
+                )
+            )
             graph.add_edge(id_values[i], id_values[j], length=distance)
             degree_centrality_array[i] += 1
             degree_centrality_array[j] += 1
@@ -216,10 +222,20 @@ def geo_barabasi_albert_network(
             continue
 
         # Compute the weight for each candidate node.
+        candidate_distances = np.asarray(
+            calculate_distances(
+                new_node_pos,
+                positions[candidate_node_idx],
+                metric=metric,
+                crs=gdf.crs,
+                geod=geod,
+            ),
+            dtype=float,
+        )
         candidate_weights = (
             degree_centrality_array[candidate_node_idx] + 1
         ) * _compute_probabilities(
-            np.linalg.norm(positions[candidate_node_idx] - new_node_pos, axis=1),
+            candidate_distances,
             a=a,
             scaling_factor=scaling_factor,
         )
@@ -230,10 +246,11 @@ def geo_barabasi_albert_network(
         selected_indices = np_rng.choice(
             candidate_node_idx, size=num_attachments, replace=False, p=candidate_weights
         )
+        dist_by_idx = dict(zip(candidate_node_idx, candidate_distances))
 
         for idx in selected_indices:
             target_node_id = id_values[idx]
-            distance = np.linalg.norm(new_node_pos - positions[idx])
+            distance = float(dist_by_idx[idx])
             if not graph.has_edge(new_node_id, target_node_id):
                 graph.add_edge(new_node_id, target_node_id, length=distance)
                 degree_centrality_array[new_idx] += 1
