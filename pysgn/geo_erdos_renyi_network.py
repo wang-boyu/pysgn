@@ -7,8 +7,15 @@ import numpy as np
 from loguru import logger
 from tqdm.auto import tqdm
 
+from .distance import (
+    DistanceMetric,
+    _get_geod,
+    _validate_crs_for_distance_metric,
+    calculate_distances,
+)
 from .utils import (
     _compute_probabilities,
+    _extract_positions,
     _find_scaling_factor,
     _get_id_col_array,
     _set_node_attributes,
@@ -24,6 +31,7 @@ def geo_erdos_renyi_network(
     id_col: str | None = None,
     node_attributes: bool | str | list[str] = True,
     constraint: Callable | None = None,
+    distance_metric: DistanceMetric = "euclidean",
     random_state: int | None = None,
     verbose: bool = False,
 ) -> nx.Graph:
@@ -67,6 +75,14 @@ def geo_erdos_renyi_network(
                                       Example: constraint=lambda u, v: u.household != v.household
                                       This will ensure that nodes from the same household are not connected.
 
+        distance_metric (str | Callable): distance metric used to compute pairwise distances and the
+                                          default scaling factor, default is "euclidean". Supported
+                                          built-in values are "euclidean" (planar CRS units),
+                                          "haversine" (great-circle meters for geographic CRS), and
+                                          "geodesic" (ellipsoidal meters via pyproj.Geod for
+                                          geographic CRS). A custom callable taking
+                                          ``(origin, targets)`` coordinate arrays may also be passed.
+
         random_state (int | None): random seed for reproducibility, default is None.
 
         verbose (bool): whether to show detailed progress messages, default is False
@@ -80,33 +96,14 @@ def geo_erdos_renyi_network(
     logger.debug(
         f"Building geo erdos-renyi network with a={a}, scaling_factor={scaling_factor}, max_degree={max_degree}"
     )
-    if gdf.crs and gdf.crs.is_geographic:
-        warnings.warn(
-            "Geometry is in a geographic CRS. "
-            "Results from distance calculations are likely incorrect. "
-            "Use 'GeoDataFrame.to_crs()' to re-project geometries to a "
-            "projected CRS before this operation.\n",
-            UserWarning,
-            stacklevel=2,
-        )
-    if gdf.crs is None:
-        warnings.warn(
-            "Input GeoDataFrame has no CRS; storing crs=None. Downstream exports will produce GeoDataFrames with an undefined coordinate reference system.",
-            UserWarning,
-            stacklevel=2,
-        )
+    metric = _validate_crs_for_distance_metric(gdf, distance_metric, stacklevel=3)
+    geod = _get_geod(gdf.crs) if metric == "geodesic" else None
     id_col_array = _get_id_col_array(gdf, id_col)
 
-    # use centroid if geometry is a polygon
-    if gdf.geometry.geom_type.iloc[0] == "Polygon":
-        positions = np.column_stack(
-            [gdf.geometry.centroid.x.values, gdf.geometry.centroid.y.values]
-        )
-    else:
-        positions = np.column_stack([gdf.geometry.x.values, gdf.geometry.y.values])
+    positions = _extract_positions(gdf)
 
     if scaling_factor is None:
-        scaling_factor = _find_scaling_factor(gdf)
+        scaling_factor = _find_scaling_factor(gdf, distance_metric=metric, geod=geod)
     np_rng = np.random.default_rng(seed=random_state)
     degree_centrality_array = np.zeros(len(gdf))
     graph = nx.Graph()
@@ -146,13 +143,22 @@ def geo_erdos_renyi_network(
             )
             continue
         # compute probabilities of connecting to other nodes
-        distances = np.linalg.norm(
-            positions[this_node_idx] - positions[candidate_node_idx], axis=1
+        distances = np.asarray(
+            calculate_distances(
+                positions[this_node_idx],
+                positions[candidate_node_idx],
+                metric=metric,
+                crs=gdf.crs,
+                geod=geod,
+            ),
+            dtype=float,
         )
         q = _compute_probabilities(distances, a=a, scaling_factor=scaling_factor)
         # for each possible edge, decide whether to connect or not
         selected = np_rng.random(size=len(candidate_node_idx)) < q
-        for i, that_node_idx in enumerate(candidate_node_idx[selected]):
+        for that_node_idx, dist in zip(
+            candidate_node_idx[selected], distances[selected]
+        ):
             # avoid exceeding the maximum degree centrality
             if degree_centrality_array[this_node_idx] >= max_degree:
                 break
@@ -162,7 +168,7 @@ def geo_erdos_renyi_network(
                 continue
             if that_node_graph_id not in graph:
                 graph.add_node(that_node_graph_id)
-            graph.add_edge(this_node_graph_id, that_node_graph_id, length=distances[i])
+            graph.add_edge(this_node_graph_id, that_node_graph_id, length=float(dist))
             degree_centrality_array[this_node_idx] += 1
             degree_centrality_array[that_node_idx] += 1
 

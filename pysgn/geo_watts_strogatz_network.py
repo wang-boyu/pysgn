@@ -7,11 +7,22 @@ import geopandas as gpd
 import networkx as nx
 import numpy as np
 from loguru import logger
-from sklearn.neighbors import KDTree
+from pyproj import Geod
+from sklearn.neighbors import BallTree, KDTree
 from tqdm.auto import tqdm
 
+from .distance import (
+    DistanceMetric,
+    _get_geod,
+    _validate_crs_for_distance_metric,
+    _validate_distance_metric,
+    _validate_geographic_latitudes,
+    calculate_distances,
+    geodesic_distance,
+)
 from .utils import (
     _create_k_col,
+    _extract_positions,
     _find_scaling_factor,
     _get_id_col_array,
     _set_node_attributes,
@@ -25,6 +36,8 @@ def _get_nearest_nodes(
     max_degree: int,
     query_factor: int = 2,
     constraint: Callable | None = None,
+    distance_metric: DistanceMetric = "euclidean",
+    geod: Geod | None = None,
     random_state: int | None = None,
     verbose: bool = False,
 ) -> tuple[dict[int, list[int]], np.ndarray]:
@@ -48,7 +61,10 @@ def _get_nearest_nodes(
         dict[int, list[int]]: dictionary of nearest neighbors for each node
         np.ndarray: array of degree centrality for each node
     """
-    logger.debug("Building KDTree for efficient nearest neighbor search")
+    metric = _validate_distance_metric(distance_metric)
+    logger.debug(
+        f"Building spatial index for nearest neighbor search (metric={metric})"
+    )
     degree_centrality_array = np.zeros(len(gdf))
     if isinstance(k, str):
         k_col = gdf[k].values // 2
@@ -58,13 +74,30 @@ def _get_nearest_nodes(
         raise ValueError("k must be an integer, a float, or a string")
     k_col = np.clip(k_col, 0, max_degree)
 
-    # Get positions from either points or polygon centroids
-    if gdf.geometry.geom_type.iloc[0] == "Polygon":
-        positions = np.stack([gdf.geometry.centroid.x, gdf.geometry.centroid.y], axis=1)
-    else:
-        positions = np.stack([gdf.geometry.x, gdf.geometry.y], axis=1)
+    positions = _extract_positions(gdf)
 
-    kdtree = KDTree(positions, metric="euclidean")
+    kdtree: KDTree | None = None
+    balltree: BallTree | None = None
+    positions_rad: np.ndarray | None = None
+    active_geod: Geod | None = None
+    ellipsoid_ratio = 1.0
+
+    if metric == "euclidean":
+        kdtree = KDTree(positions, metric="euclidean")
+    elif metric in ("haversine", "geodesic"):
+        _validate_geographic_latitudes(positions)
+        positions_rad = np.radians(positions[:, [1, 0]])
+        balltree = BallTree(positions_rad, metric="haversine")
+        if metric == "geodesic":
+            active_geod = geod if geod is not None else _get_geod(gdf.crs)
+            # Globally bound the ratio between ellipsoidal geodesic distance and
+            # spherical great-circle angle: on an ellipsoid with axes (a, b),
+            # principal curvature radii range between b^2/a and a^2/b, so their
+            # worst-case ratio is (max(a/b, b/a))^3 (~1.0101 on WGS84).
+            ellipsoid_ratio = (
+                max(active_geod.a / active_geod.b, active_geod.b / active_geod.a) ** 3
+                * 1.001
+            )
 
     nearest_neighbors = defaultdict(list)
     desc = (
@@ -73,7 +106,7 @@ def _get_nearest_nodes(
         else f"Finding nearest neighbors based on column {k}"
     )
 
-    # Step 2: Find nearest neighbors using KDTree queries with constraint handling
+    # Step 2: Find nearest neighbors using spatial index queries with constraint handling
     for this_node_idx in tqdm(range(len(gdf)), desc=desc, disable=not verbose):
         expected_num_neighbors = k_col[this_node_idx]
         if expected_num_neighbors > max_degree:
@@ -87,15 +120,73 @@ def _get_nearest_nodes(
             )
             continue
         neighbors_set = set()  # Track neighbors in a set to avoid duplicates
+        custom_sorted_idxs: np.ndarray | None = None
+        if callable(metric):
+            all_dists = np.asarray(
+                calculate_distances(
+                    positions[this_node_idx],
+                    positions,
+                    metric=metric,
+                    crs=gdf.crs,
+                    geod=active_geod,
+                ),
+                dtype=float,
+            )
+            custom_sorted_idxs = np.argsort(all_dists)
+
         # Initially query more neighbors to account for filtering
         query_k = min(expected_num_neighbors * query_factor, len(gdf) - 1)
         while len(neighbors_set) < expected_num_neighbors:
-            # Query KDTree for the next batch of neighbors
-            _, idxs = kdtree.query(
-                [positions[this_node_idx]], k=query_k + 1
-            )  # +1 to avoid self-loop
+            if kdtree is not None:
+                _, idxs_2d = kdtree.query(
+                    [positions[this_node_idx]], k=query_k + 1
+                )  # +1 to avoid self-loop
+                candidate_idxs = idxs_2d[0]
+            elif metric == "haversine":
+                assert balltree is not None and positions_rad is not None
+                _, idxs_2d = balltree.query(
+                    [positions_rad[this_node_idx]], k=query_k + 1
+                )
+                candidate_idxs = idxs_2d[0]
+            elif metric == "geodesic":
+                assert balltree is not None and positions_rad is not None
+                if query_k == len(gdf) - 1:
+                    all_geod_dists = np.asarray(
+                        geodesic_distance(
+                            positions[this_node_idx],
+                            positions,
+                            crs=gdf.crs,
+                            geod=active_geod,
+                        ),
+                        dtype=float,
+                    )
+                    candidate_idxs = np.argsort(all_geod_dists)
+                else:
+                    dists_rad, _ = balltree.query(
+                        [positions_rad[this_node_idx]], k=query_k + 1
+                    )
+                    search_radius = min(
+                        np.pi,
+                        float(dists_rad[0, -1]) * ellipsoid_ratio + 1e-9,
+                    )
+                    radius_cands = balltree.query_radius(
+                        [positions_rad[this_node_idx]], r=search_radius
+                    )[0]
+                    cand_dists = np.asarray(
+                        geodesic_distance(
+                            positions[this_node_idx],
+                            positions[radius_cands],
+                            crs=gdf.crs,
+                            geod=active_geod,
+                        ),
+                        dtype=float,
+                    )
+                    candidate_idxs = radius_cands[np.argsort(cand_dists)]
+            else:
+                assert custom_sorted_idxs is not None
+                candidate_idxs = custom_sorted_idxs[: query_k + 1]
 
-            for new_node_idx in idxs[0]:
+            for new_node_idx in candidate_idxs:
                 if new_node_idx == this_node_idx:  # Skip the node itself
                     continue
                 if new_node_idx in neighbors_set:  # Skip if already added
@@ -162,6 +253,7 @@ def geo_watts_strogatz_network(
     query_factor: int = 2,
     node_attributes: bool | str | list[str] = True,
     constraint: Callable | None = None,
+    distance_metric: DistanceMetric = "euclidean",
     random_state: int | None = None,
     verbose: bool = False,
 ) -> nx.Graph:
@@ -216,6 +308,14 @@ def geo_watts_strogatz_network(
                                       Example: constraint=lambda u, v: u.household != v.household
                                       This will ensure that nodes from the same household are not connected.
 
+        distance_metric (str | Callable): distance metric used for nearest-neighbor search, pairwise
+                                          distances, and the default scaling factor, default is
+                                          "euclidean". Supported built-in values are "euclidean"
+                                          (planar CRS units), "haversine" (great-circle meters for
+                                          geographic CRS), and "geodesic" (ellipsoidal meters via
+                                          pyproj.Geod for geographic CRS). A custom callable taking
+                                          ``(origin, targets)`` coordinate arrays may also be passed.
+
         random_state (int | None): random seed for reproducibility, default is None.
 
         verbose (bool): whether to show detailed progress messages, default is False
@@ -229,21 +329,8 @@ def geo_watts_strogatz_network(
     logger.debug(
         f"Building geo watts-strogatz network with k={k}, p={p}, a={a}, scaling_factor={scaling_factor}, max_degree={max_degree}"
     )
-    if gdf.crs and gdf.crs.is_geographic:
-        warnings.warn(
-            "Geometry is in a geographic CRS. "
-            "Results from distance calculations are likely incorrect. "
-            "Use 'GeoDataFrame.to_crs()' to re-project geometries to a "
-            "projected CRS before this operation.\n",
-            UserWarning,
-            stacklevel=2,
-        )
-    if gdf.crs is None:
-        warnings.warn(
-            "Input GeoDataFrame has no CRS; storing crs=None. Downstream exports will produce GeoDataFrames with an undefined coordinate reference system.",
-            UserWarning,
-            stacklevel=2,
-        )
+    metric = _validate_crs_for_distance_metric(gdf, distance_metric, stacklevel=3)
+    geod = _get_geod(gdf.crs) if metric == "geodesic" else None
     if k == 0:
         raise ValueError("k must be greater than 0")
     if not 0 <= p <= 1:
@@ -256,6 +343,8 @@ def geo_watts_strogatz_network(
             max_degree=max_degree,
             query_factor=query_factor,
             constraint=constraint,
+            distance_metric=metric,
+            geod=geod,
             random_state=random_state,
             verbose=verbose,
         )
@@ -269,44 +358,39 @@ def geo_watts_strogatz_network(
         graph.graph["index_name"] = gdf.index.name
     else:
         graph.graph["id_col"] = id_col
-    # use centroid if geometry is a polygon
-    if gdf.geometry.geom_type.iloc[0] == "Polygon":
-        pos_x_array = gdf.geometry.centroid.x.values
-        pos_y_array = gdf.geometry.centroid.y.values
-    else:
-        pos_x_array = gdf.geometry.x.values
-        pos_y_array = gdf.geometry.y.values
+    positions = _extract_positions(gdf)
     for this_node_idx in tqdm(
         nearest_neighbors,
         desc="Creating initial network from nearest neighbors",
         disable=not verbose,
     ):
-        for neighboring_node_idx in nearest_neighbors[this_node_idx]:
-            distance = (
-                float(pos_x_array[this_node_idx] - pos_x_array[neighboring_node_idx])
-                ** 2
-                + (
-                    float(
-                        pos_y_array[this_node_idx] - pos_y_array[neighboring_node_idx]
-                    )
-                    ** 2
-                )
-            ) ** 0.5
-            this_node_graph_id = (
-                id_col_array[this_node_idx] if id_col else this_node_idx
-            )
-            if this_node_graph_id not in graph:
-                graph.add_node(this_node_graph_id)
+        neighbor_idxs = nearest_neighbors[this_node_idx]
+        if not neighbor_idxs:
+            continue
+        neighbor_distances = np.asarray(
+            calculate_distances(
+                positions[this_node_idx],
+                positions[neighbor_idxs],
+                metric=metric,
+                crs=gdf.crs,
+                geod=geod,
+            ),
+            dtype=float,
+        )
+        this_node_graph_id = id_col_array[this_node_idx] if id_col else this_node_idx
+        if this_node_graph_id not in graph:
+            graph.add_node(this_node_graph_id)
+        for neighboring_node_idx, dist in zip(neighbor_idxs, neighbor_distances):
             neighboring_node_graph_id = (
                 id_col_array[neighboring_node_idx] if id_col else neighboring_node_idx
             )
             if neighboring_node_graph_id not in graph:
                 graph.add_node(neighboring_node_graph_id)
             graph.add_edge(
-                this_node_graph_id, neighboring_node_graph_id, length=distance
+                this_node_graph_id, neighboring_node_graph_id, length=float(dist)
             )
     if scaling_factor is None:
-        scaling_factor = _find_scaling_factor(gdf)
+        scaling_factor = _find_scaling_factor(gdf, distance_metric=metric, geod=geod)
     np_rng = np.random.default_rng(seed=random_state)
     # connect each node to k/2 neighbors
     # rewire edges from each node
@@ -361,17 +445,15 @@ def geo_watts_strogatz_network(
                             stacklevel=2,
                         )
                         break
-                    distance = (
-                        float(pos_x_array[this_node_idx] - pos_x_array[random_node_idx])
-                        ** 2
-                        + (
-                            float(
-                                pos_y_array[this_node_idx]
-                                - pos_y_array[random_node_idx]
-                            )
-                            ** 2
+                    distance = float(
+                        calculate_distances(
+                            positions[this_node_idx],
+                            positions[random_node_idx],
+                            metric=metric,
+                            crs=gdf.crs,
+                            geod=geod,
                         )
-                    ) ** 0.5
+                    )
                     # if distance is less than minimum distance, connect with probability 1
                     # minimum distance is determined by method _find_scaling_factor
                     if distance < 1 / scaling_factor:
